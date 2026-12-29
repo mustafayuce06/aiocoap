@@ -339,7 +339,13 @@ class DTLSClientConnection(interfaces.EndpointAddress):
             if parent is None:
                 self.transport.close()
                 return
-            parent._inject_error(exc)
+            # asyncio reports a failing sendto from inside sendto, which can
+            # be inside a call into the DTLS socket: a write, or the alert
+            # sent while resetting the peer. Shutting down right there resets
+            # the peer under that call, which crashes tinydtls (or recurses
+            # through more failing alerts until it does), so the error is
+            # only acted on once that call has returned.
+            asyncio.get_running_loop().call_soon(parent._inject_error, exc)
 
         def datagram_received(self, data, addr):
             parent = self.parent()
