@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import asyncio
 import errno
 import unittest
 
@@ -83,15 +84,18 @@ class TestDTLSSendError(TestServerBase, WithDTLSClient, WithDTLSServer):
         request.opt.uri_path = ["empty"]
         return request
 
-    def client_connections(self):
+    def client_dtls_interface(self):
         from aiocoap.transports.tinydtls import MessageInterfaceTinyDTLS
 
         for tokenmanager in self.client.request_interfaces:
             messagemanager = getattr(tokenmanager, "token_interface", None)
             interface = getattr(messagemanager, "message_interface", None)
             if isinstance(interface, MessageInterfaceTinyDTLS):
-                return list(interface._pool.values())
-        return []
+                return interface
+        raise AssertionError("the client has no DTLS interface")
+
+    def client_connections(self):
+        return list(self.client_dtls_interface()._pool.values())
 
     async def test_unreachable_after_connecting(self):
         """Datagrams to an established peer start failing, as when the route
@@ -115,6 +119,45 @@ class TestDTLSSendError(TestServerBase, WithDTLSClient, WithDTLSServer):
 
         with self.assertRaises(aiocoap.error.NetworkError):
             await self.client.request(self.build_request()).response
+
+        response = await self.client.request(self.build_request()).response
+        self.assertEqual(response.code, aiocoap.CONTENT)
+
+    async def test_unreachable_when_connecting(self):
+        """Opening the socket fails at once, as a UDP connect does when there
+        is no route to the peer: the request fails, the half-built connection
+        shuts down without an error of its own, and the next request
+        connects."""
+        interface = self.client_dtls_interface()
+        made = []
+        connection_for_address = interface._connection_for_address
+
+        def recording(*args, **kwargs):
+            connection = connection_for_address(*args, **kwargs)
+            made.append(connection)
+            return connection
+
+        async def unreachable(*args, **kwargs):
+            raise OSError(errno.ENETUNREACH, "Network is unreachable")
+
+        interface._connection_for_address = recording
+        interface.loop.create_datagram_endpoint = unreachable
+        try:
+            with self.assertRaises(aiocoap.error.NetworkError):
+                await self.client.request(self.build_request()).response
+        finally:
+            del interface.loop.create_datagram_endpoint
+            del interface._connection_for_address
+
+        self.assertTrue(made)
+        await asyncio.wait([connection._startup for connection in made])
+        for connection in made:
+            startup = connection._startup
+            self.assertTrue(
+                startup.cancelled() or startup.exception() is None,
+                "shutting down a half-built connection raised %r"
+                % (None if startup.cancelled() else startup.exception()),
+            )
 
         response = await self.client.request(self.build_request()).response
         self.assertEqual(response.code, aiocoap.CONTENT)

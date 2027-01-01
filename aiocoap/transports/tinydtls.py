@@ -134,6 +134,11 @@ class DTLSClientConnection(interfaces.EndpointAddress):
         self.coaptransport = coaptransport
         self.hostinfo = hostportjoin(host, None if port == COAPS_PORT else port)
 
+        # Set by _start once it gets that far; shutdown() can come earlier,
+        # eg. when there is no route to the peer and the socket cannot open.
+        self._transport = None
+        self._retransmission_task = None
+
         self._startup = asyncio.ensure_future(self._start())
 
     def _remove_from_pool(self):
@@ -247,7 +252,8 @@ class DTLSClientConnection(interfaces.EndpointAddress):
         self._remove_from_pool()
 
         self._startup.cancel()
-        self._retransmission_task.cancel()
+        if self._retransmission_task is not None:
+            self._retransmission_task.cancel()
 
         if self._connection is not None:
             # This also does what `.close()` does -- that would happen at
@@ -259,7 +265,8 @@ class DTLSClientConnection(interfaces.EndpointAddress):
         # doing this here allows the dtls socket to send a final word, but
         # by closing this, we protect the nascent next connection from any
         # delayed ICMP errors that might still wind up in the old socket
-        self._transport.close()
+        if self._transport is not None:
+            self._transport.close()
 
     def __del__(self):
         # Breaking the loops between the DTLS object and this here to allow for
